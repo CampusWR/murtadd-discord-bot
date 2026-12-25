@@ -1,0 +1,1 @@
+"""MURTADD Discord bot cogs."""

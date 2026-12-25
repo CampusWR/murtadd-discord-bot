@@ -1,0 +1,18 @@
+{
+  "common": {
+    "confirm": "Confirm",
+    "cancel": "Cancel",
+    "close": "Close",
+    "previous": "Previous",
+    "next": "Next",
+    "page_indicator": "Page {page} of {total}",
+    "unauthorized": "You do not have permission to perform this action.",
+    "error_generic": "Something went wrong. Please try again later.",
+    "action_cancelled": "Action cancelled.",
+    "footer": "MURTADD · Tunis Al-Murtadd"
+  },
+  "status": {
+    "online": "MURTADD is online and operational.",
+    "db_healthy": "Database connection healthy."
+  }
+}

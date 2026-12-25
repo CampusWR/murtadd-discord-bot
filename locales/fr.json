@@ -1,0 +1,18 @@
+{
+  "common": {
+    "confirm": "Confirmer",
+    "cancel": "Annuler",
+    "close": "Fermer",
+    "previous": "Précédent",
+    "next": "Suivant",
+    "page_indicator": "Page {page} sur {total}",
+    "unauthorized": "Vous n'avez pas la permission d'effectuer cette action.",
+    "error_generic": "Une erreur est survenue. Veuillez réessayer plus tard.",
+    "action_cancelled": "Action annulée.",
+    "footer": "MURTADD · Tunis Al-Murtadd"
+  },
+  "status": {
+    "online": "MURTADD est en ligne et opérationnel.",
+    "db_healthy": "Connexion à la base de données opérationnelle."
+  }
+}
