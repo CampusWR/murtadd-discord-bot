@@ -1,0 +1,153 @@
+"""DB-backed recoverable scheduled job service (tempbans, temproles, reminders, giveaways)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select, update
+
+from core.constants import JobStatus
+from database.base import utc_now
+from database.models.ops import ScheduledJob
+from database.session import DatabaseManager
+
+logger = logging.getLogger(__name__)
+
+JobHandler = Callable[[ScheduledJob], Awaitable[None]]
+
+
+class JobScheduler:
+    """Lightweight asyncio polling scheduler backed by the scheduled_jobs table.
+
+    Survives restarts: overdue jobs remain SCHEDULED and execute immediately on recovery.
+    """
+
+    def __init__(self, db_manager: DatabaseManager, *, poll_interval: float = 15.0) -> None:
+        self.db_manager = db_manager
+        self.poll_interval = poll_interval
+        self._handlers: dict[str, JobHandler] = {}
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    def register_handler(self, job_type: str, handler: JobHandler) -> None:
+        self._handlers[job_type] = handler
+
+    async def schedule(
+        self,
+        guild_id: int,
+        job_type: str,
+        run_at: datetime,
+        payload: dict[str, Any],
+    ) -> ScheduledJob:
+        async with self.db_manager.session_factory() as session:
+            job = ScheduledJob(
+                guild_id=guild_id,
+                job_type=job_type,
+                run_at=run_at,
+                payload=payload,
+                status=JobStatus.SCHEDULED.value,
+            )
+            session.add(job)
+            await session.commit()
+            await session.refresh(job)
+            return job
+
+    async def cancel_matching(
+        self, guild_id: int, job_type: str, match_key: str, value: Any
+    ) -> int:
+        """Cancel scheduled jobs matching a payload key/value pair."""
+        async with self.db_manager.session_factory() as session:
+            stmt = select(ScheduledJob).where(
+                ScheduledJob.guild_id == guild_id,
+                ScheduledJob.job_type == job_type,
+                ScheduledJob.status == JobStatus.SCHEDULED.value,
+            )
+            jobs = (await session.execute(stmt)).scalars().all()
+            cancelled = 0
+            for job in jobs:
+                if job.payload.get(match_key) == value:
+                    job.status = JobStatus.CANCELLED.value
+                    cancelled += 1
+            if cancelled:
+                await session.commit()
+            return cancelled
+
+    async def run_due_once(self, *, now: datetime | None = None, batch_size: int = 25) -> int:
+        """Fetch and execute due jobs; safe to call directly from tests."""
+        current = now or utc_now()
+        async with self.db_manager.session_factory() as session:
+            stmt = (
+                select(ScheduledJob)
+                .where(
+                    ScheduledJob.status == JobStatus.SCHEDULED.value,
+                    ScheduledJob.run_at <= current,
+                )
+                .order_by(ScheduledJob.run_at.asc())
+                .limit(batch_size)
+            )
+            due_jobs = list((await session.execute(stmt)).scalars().all())
+            for job in due_jobs:
+                job.status = JobStatus.RUNNING.value
+            if due_jobs:
+                await session.commit()
+
+        processed = 0
+        for job in due_jobs:
+            handler = self._handlers.get(job.job_type)
+            if handler is None:
+                await self._mark_status(
+                    job.id,
+                    JobStatus.FAILED,
+                    error=f"No handler registered for job_type='{job.job_type}'",
+                )
+                continue
+            try:
+                await handler(job)
+                await self._mark_status(job.id, JobStatus.COMPLETED)
+                processed += 1
+            except Exception as exc:
+                logger.exception("Scheduled job %s (%s) failed.", job.id, job.job_type)
+                await self._mark_status(job.id, JobStatus.FAILED, error=str(exc))
+        return processed
+
+    async def _mark_status(
+        self, job_id: int, status: JobStatus, *, error: str | None = None
+    ) -> None:
+        async with self.db_manager.session_factory() as session:
+            await session.execute(
+                update(ScheduledJob)
+                .where(ScheduledJob.id == job_id)
+                .values(status=status.value, last_error=error)
+            )
+            await session.commit()
+
+    async def _loop(self) -> None:
+        logger.info("JobScheduler started (poll_interval=%.1fs).", self.poll_interval)
+        while not self._stop_event.is_set():
+            try:
+                count = await self.run_due_once()
+                if count:
+                    logger.info("Executed %d due scheduled job(s).", count)
+            except Exception:
+                logger.exception("Unexpected error in JobScheduler loop.")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.poll_interval)
+        logger.info("JobScheduler stopped.")
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._loop(), name="murtadd-scheduler")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None

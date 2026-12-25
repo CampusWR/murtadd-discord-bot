@@ -9,11 +9,18 @@ from discord.ext import commands
 
 from core.config import Settings, get_settings
 from database.session import DatabaseManager, get_db_manager
+from services.scheduler import JobScheduler
 
 logger = logging.getLogger(__name__)
 
 # Extensions loaded in order. Subsequent phases append new cogs here.
-INITIAL_EXTENSIONS: tuple[str, ...] = ("bot.cogs.core_cog",)
+INITIAL_EXTENSIONS: tuple[str, ...] = (
+    "bot.cogs.core_cog",
+    "bot.cogs.logging_cog",
+    "bot.cogs.welcome",
+    "bot.cogs.moderation",
+    "bot.cogs.automod",
+)
 
 
 def build_intents(settings: Settings) -> discord.Intents:
@@ -36,6 +43,7 @@ class MurtaddBot(commands.Bot):
     ) -> None:
         self.settings = settings or get_settings()
         self.db_manager = db_manager or get_db_manager()
+        self.scheduler = JobScheduler(self.db_manager)
         super().__init__(
             command_prefix=commands.when_mentioned,
             intents=build_intents(self.settings),
@@ -49,10 +57,12 @@ class MurtaddBot(commands.Bot):
         )
 
     async def setup_hook(self) -> None:
-        """Load cogs and synchronize slash commands safely."""
+        """Load cogs, start persistent scheduler, and synchronize slash commands safely."""
         for extension in INITIAL_EXTENSIONS:
             await self.load_extension(extension)
             logger.info("Loaded extension: %s", extension)
+
+        self.scheduler.start()
 
         if self.settings.discord_dev_guild_id:
             guild = discord.Object(id=self.settings.discord_dev_guild_id)
@@ -62,6 +72,10 @@ class MurtaddBot(commands.Bot):
         else:
             await self.tree.sync()
             logger.info("Synced global slash commands.")
+
+    async def close(self) -> None:
+        await self.scheduler.stop()
+        await super().close()
 
     async def on_ready(self) -> None:
         user_label = f"{self.user} ({self.user.id})" if self.user else "unknown"

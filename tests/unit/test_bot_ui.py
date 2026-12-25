@@ -49,3 +49,17 @@ async def test_confirm_and_paginator_views_initialize() -> None:
     assert paginator.prev_button.disabled is True
     assert paginator.next_button.disabled is False
     assert "Page 1 of 2" in (paginator.current_embed.footer.text or "")
+
+
+async def test_all_extensions_load_cleanly(test_settings: object, db_manager: object) -> None:
+    from bot.main import INITIAL_EXTENSIONS, create_bot
+
+    bot = create_bot(settings=test_settings, db_manager=db_manager)  # type: ignore[arg-type]
+    for ext in INITIAL_EXTENSIONS:
+        await bot.load_extension(ext)
+    loaded = set(bot.extensions.keys())
+    assert set(INITIAL_EXTENSIONS).issubset(loaded)
+    command_names = {cmd.name for cmd in bot.tree.get_commands()}
+    for expected in ("ping", "welcome", "verify", "logging", "warn", "ban", "tempban", "automod"):
+        assert expected in command_names
+    await bot.close()

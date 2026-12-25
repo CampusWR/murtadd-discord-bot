@@ -8,16 +8,14 @@ Modular Discord community management bot and web dashboard for **Tunis Al-Murtad
 
 ## Current Status
 
-**Phase 1 — Foundation** complete (pending verification/next phase approval):
-- Clean modular architecture separating `core/`, `database/`, `services/`, `bot/`, and `dashboard/backend/`
-- Pydantic Settings configuration with `SecretStr` protection and fail-fast production checks
-- Structured console/JSON logging with automatic secret redaction
-- Async SQLAlchemy 2 database layer (SQLite WAL default, PostgreSQL compatible) + Alembic batch migrations
-- Guild-scoped repositories (`GuildRepository`, `AuditRepository`) with privacy-by-default flags
-- Reusable Discord UI kit (`MurtaddEmbed`, `ConfirmView`, `PaginatorView`) + `/ping` diagnostic command
-- FastAPI foundation (`/api/v1/health`, `/api/v1/ready`, `/api/v1/meta`) with security headers & CORS
-- Tri-lingual locale loader (`en`, `fr`, `ar`)
-- GitHub Actions CI workflow + automated test suite (including zero-economy guardrail)
+**Phase 2 — Core Discord Functionality** complete (all 34 tests & Ruff checks green):
+- **Phase 1 — Foundation:** Modular architecture (`core/`, `database/`, `services/`, `bot/`, `dashboard/backend/`), Pydantic Settings (`SecretStr`), secret-redacting structured logging, async SQLAlchemy 2 (SQLite WAL + PostgreSQL-ready) with Alembic batch migrations, FastAPI foundation with security headers, reusable `bot/ui/` kit, tri-lingual `en`/`fr`/`ar` locales, GitHub Actions CI, Tunis Al-Murtadd branding assets, zero-economy guardrail.
+- **Phase 2 — Core Discord Functionality:**
+  - Welcome, goodbye, boost announcements, autoroles, account-age flags & persistent rules-acceptance verification button ([`bot/cogs/welcome.py`](bot/cogs/welcome.py))
+  - Categorized logging router with message-content logging **disabled by default** ([`bot/cogs/logging_cog.py`](bot/cogs/logging_cog.py))
+  - Full moderation suite (`warn`, `warnings`, `case`, `revoke-case`, `timeout`, `untimeout`, `kick`, `ban`, `tempban`, `unban`, `purge`, `slowmode`, `lock`, `unlock`, `nick`, `modrole`, `note`, `appeal`) with role hierarchy checks, sequential per-guild Case IDs, and immutable audit records ([`bot/cogs/moderation.py`](bot/cogs/moderation.py))
+  - DB-backed recoverable `JobScheduler` for tempban expiration & timed jobs ([`services/scheduler.py`](services/scheduler.py))
+  - Automod engine (spam, duplicates, mention spam, invites, links, Arabic/FR/EN forbidden words, suspicious accounts, raid detection, configurable escalation, exemptions) ([`services/automod.py`](services/automod.py))
 
 ## Quick Start
 
