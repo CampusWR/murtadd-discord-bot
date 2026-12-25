@@ -19,8 +19,20 @@ COLOR_CHARCOAL_INT = 0x141519
 COLOR_CRIMSON_HEX = "#B91C1C"
 COLOR_CRIMSON_INT = 0xB91C1C
 
+# Official colors sampled from Tunis Al-Murtadd LOGO.jpg
+COLOR_BRAND_EMBLEM_HEX = "#BE0714"
+COLOR_BRAND_EMBLEM_INT = 0xBE0714
+COLOR_BRAND_FIELD_HEX = "#C90008"
+
 COLOR_CRIMSON_BRIGHT_HEX = "#DC2626"
 COLOR_CRIMSON_BRIGHT_INT = 0xDC2626
+
+# Brand asset filenames (located under assets/branding/ and dashboard/frontend/public/branding/)
+BRAND_LOGO_ORIGINAL = "assets/branding/logo.jpg"
+BRAND_LOGO_SQUARE = "assets/branding/logo_square.png"
+BRAND_EMBLEM_CIRCLE = "assets/branding/emblem.png"
+BRAND_EMBLEM_MARK = "assets/branding/emblem_mark.png"
+BRAND_FAVICON = "assets/branding/favicon.png"
 
 COLOR_SURFACE_HEX = "#1C1E24"
 COLOR_TEXT_PRIMARY_HEX = "#F3F4F6"
