@@ -32,12 +32,7 @@ def create_app(
         configure_logging(
             level=cfg.log_level,
             log_format=cfg.log_format,
-            extra_secrets=(
-                cfg.discord_bot_token.get_secret_value(),
-                cfg.discord_client_secret.get_secret_value(),
-                cfg.secret_key.get_secret_value(),
-                cfg.ai_api_key.get_secret_value(),
-            ),
+            settings=cfg,
         )
         manager = db_manager or init_db_manager(cfg.database_url)
         app.state.settings = cfg

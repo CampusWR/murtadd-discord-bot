@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sys
 
 import pytest
 from pydantic import ValidationError
 
 from core.config import Settings
 from core.i18n import is_rtl, translate
-from core.logging import REDACTED, SecretRedactionFilter, redact_secrets
+from core.logging import (
+    REDACTED,
+    ConsoleFormatter,
+    JsonFormatter,
+    SecretRedactionFilter,
+    configured_log_secrets,
+    redact_secrets,
+)
 from core.security import (
     constant_time_equal,
     decrypt_value,
@@ -64,13 +73,85 @@ def test_redact_secrets_scrubs_tokens_and_headers() -> None:
     raw = (
         f"Connecting with token={fake_bot_token} "
         "Authorization: Bearer super_secret_oauth_token "
-        "murtadd_session=raw_cookie_value"
+        "Authorization: Digest digest_secret_value "
+        "Cookie: session=raw_cookie_value; refresh_token=raw_refresh_value"
     )
     scrubbed = redact_secrets(raw, extra_secrets=("custom_secret_12345",))
     assert fake_bot_token not in scrubbed
     assert "super_secret_oauth_token" not in scrubbed
+    assert "digest_secret_value" not in scrubbed
     assert "raw_cookie_value" not in scrubbed
+    assert "raw_refresh_value" not in scrubbed
     assert scrubbed.count(REDACTED) >= 3
+    structured_message = redact_secrets(
+        '{"password": "unconfigured password", "authorization": "Digest private-value"}'
+    )
+    assert "unconfigured password" not in structured_message
+    assert "private-value" not in structured_message
+
+
+def test_logging_redacts_configured_secrets_in_messages_exceptions_and_fields() -> None:
+    secret = "configured-secret-value"
+    record = logging.LogRecord(
+        name="murtadd.test",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="Request failed",
+        args=(),
+        exc_info=None,
+    )
+    record.request_id = secret
+    record.context = {
+        "password": "unconfigured-password",
+        "nested": [{"authorization": "Bearer unconfigured-header-secret"}],
+    }
+    try:
+        raise RuntimeError(f"Failure included {secret} and password=short")
+    except RuntimeError:
+        record.exc_info = sys.exc_info()
+
+    filt = SecretRedactionFilter(extra_secrets=(secret, "short"))
+    assert filt.filter(record) is True
+    assert record.context["password"] == REDACTED
+    assert record.context["nested"] == [{"authorization": REDACTED}]
+
+    payload = json.loads(JsonFormatter(extra_secrets=(secret, "short")).format(record))
+    assert secret not in str(payload)
+    assert "short" not in str(payload)
+    assert payload["request_id"] == REDACTED
+    assert REDACTED in payload["exception"]
+    console_output = ConsoleFormatter(extra_secrets=(secret, "short")).format(record)
+    assert secret not in console_output
+    assert "short" not in console_output
+
+
+def test_configured_log_secrets_include_settings_and_database_credentials() -> None:
+    database_url = "postgresql+asyncpg://db-user:db-password@localhost/murtadd"
+    cfg = Settings(
+        app_env="test",
+        database_url=database_url,
+        discord_bot_token="bot-token-value",
+        discord_client_secret="oauth-client-secret",
+        secret_key="session-secret-value",
+        encryption_key="encryption-key-value",
+        ai_api_key="ai-provider-secret",
+    )
+
+    secrets = configured_log_secrets(cfg)
+    assert {
+        "bot-token-value",
+        "oauth-client-secret",
+        "session-secret-value",
+        "encryption-key-value",
+        "ai-provider-secret",
+        "db-password",
+    }.issubset(secrets)
+    assert "db-user" not in secrets
+    scrubbed_url = redact_secrets(database_url, secrets)
+    assert "db-user" not in scrubbed_url
+    assert "db-password" not in scrubbed_url
+    assert "localhost/murtadd" in scrubbed_url
 
 
 def test_secret_redaction_filter_modifies_log_record() -> None:

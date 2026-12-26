@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -18,6 +19,24 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, GuildScopedMixin, TimestampMixin
+
+
+class ChannelLockState(Base):
+    """Persist the @everyone send_messages value captured before a channel lock."""
+
+    __tablename__ = "channel_lock_states"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["guild_id"],
+            ["guilds.guild_id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    guild_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    channel_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    original_send_messages: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
 
 
 class ModerationCase(Base, GuildScopedMixin, TimestampMixin):

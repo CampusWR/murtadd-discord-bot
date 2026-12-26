@@ -8,6 +8,7 @@ from datetime import timedelta
 import discord
 from discord import app_commands
 from discord.ext import commands
+from sqlalchemy.exc import SQLAlchemyError
 
 from bot.ui.embeds import (
     crimson_embed,
@@ -27,7 +28,7 @@ from core.constants import LogCategory
 from database.base import utc_now
 from database.models.ops import ScheduledJob
 from services.logging_service import LoggingService
-from services.moderation import ModerationService
+from services.moderation import ChannelLockStateError, ModerationService
 from services.scheduler import JobScheduler
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,22 @@ class ModerationCog(commands.Cog, name="Moderation"):
             bot_member=interaction.guild.me,
         )
         return res.allowed, res.reason
+
+    @staticmethod
+    async def _set_everyone_send_messages(
+        channel: discord.TextChannel,
+        everyone: discord.Role,
+        value: bool | None,
+        *,
+        reason: str,
+    ) -> None:
+        overwrite = channel.overwrites_for(everyone)
+        overwrite.send_messages = value
+        await channel.set_permissions(
+            everyone,
+            overwrite=None if overwrite.is_empty() else overwrite,
+            reason=reason,
+        )
 
     @app_commands.command(name="warn", description="Issue a formal warning with a Case ID.")
     @app_commands.default_permissions(moderate_members=True)
@@ -314,11 +331,45 @@ class ModerationCog(commands.Cog, name="Moderation"):
     ) -> None:
         if interaction.guild is None:
             return
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                embed=error_embed("Denied", "This command requires a guild moderator."),
+                ephemeral=True,
+            )
+            return
+        bot_member = interaction.guild.me
+        if not interaction.user.guild_permissions.moderate_members:
+            await interaction.response.send_message(
+                embed=error_embed("Denied", "You need the Moderate Members permission."),
+                ephemeral=True,
+            )
+            return
+        if bot_member is None or not bot_member.guild_permissions.moderate_members:
+            await interaction.response.send_message(
+                embed=error_embed("Permission Error", "I need the Moderate Members permission."),
+                ephemeral=True,
+            )
+            return
+        ok, err = self._hierarchy_ok(interaction, member)
+        if not ok:
+            await interaction.response.send_message(
+                embed=error_embed("Denied", err), ephemeral=True
+            )
+            return
         try:
             await member.timeout(None, reason=reason)
         except discord.Forbidden:
             await interaction.response.send_message(
                 embed=error_embed("Permission Error", "I lack permission to remove timeout."),
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Timeout Removal Failed",
+                    "Discord could not remove this timeout. No moderation case was recorded.",
+                ),
                 ephemeral=True,
             )
             return
@@ -607,16 +658,120 @@ class ModerationCog(commands.Cog, name="Moderation"):
         target = channel or interaction.channel
         if not isinstance(target, discord.TextChannel):
             return
-        await target.set_permissions(
-            interaction.guild.default_role, send_messages=False, reason=reason
-        )
-        await self.mod_service.create_case(
-            interaction.guild.id,
-            action="lock",
-            target_id=target.id,
-            moderator_id=interaction.user.id,
-            reason=reason,
-        )
+        everyone = interaction.guild.default_role
+        original_send_messages = target.overwrites_for(everyone).send_messages
+        try:
+            await self.mod_service.begin_channel_lock(
+                interaction.guild.id,
+                target.id,
+                original_send_messages,
+            )
+        except ChannelLockStateError:
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Channel Lock Unavailable",
+                    "This channel is already locked or a previous lock operation needs review.",
+                ),
+                ephemeral=True,
+            )
+            return
+        except SQLAlchemyError:
+            logger.exception("Unable to save original permissions for channel %s.", target.id)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Channel Lock Failed",
+                    "The original channel permissions could not be saved; no lock was applied.",
+                ),
+                ephemeral=True,
+            )
+            return
+
+        try:
+            await self._set_everyone_send_messages(target, everyone, False, reason=reason)
+        except discord.Forbidden:
+            cleanup_failed = False
+            try:
+                await self.mod_service.cancel_channel_lock(interaction.guild.id, target.id)
+            except SQLAlchemyError:
+                cleanup_failed = True
+                logger.exception("Unable to clear pending lock state for channel %s.", target.id)
+            message = (
+                "I cannot lock this channel. The saved state could not be cleared and needs "
+                "manual review."
+                if cleanup_failed
+                else "I cannot lock this channel."
+            )
+            await interaction.response.send_message(
+                embed=error_embed("Permission Error", message),
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            try:
+                await self._set_everyone_send_messages(
+                    target, everyone, original_send_messages, reason=reason
+                )
+                await self.mod_service.cancel_channel_lock(interaction.guild.id, target.id)
+            except (discord.HTTPException, SQLAlchemyError):
+                logger.exception(
+                    "Lock failed and compensation was incomplete for channel %s.", target.id
+                )
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "Channel Lock Needs Review",
+                        "Discord could not confirm the lock, and automatic restoration was "
+                        "incomplete. The saved state was retained for manual review.",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                embed=error_embed("Channel Lock Failed", "Discord could not lock this channel."),
+                ephemeral=True,
+            )
+            return
+
+        try:
+            await self.mod_service.record_channel_lock(
+                interaction.guild.id,
+                target.id,
+                moderator_id=interaction.user.id,
+                reason=reason,
+            )
+        except (SQLAlchemyError, ChannelLockStateError):
+            logger.exception(
+                "Unable to record channel lock for guild %s channel %s.",
+                interaction.guild.id,
+                target.id,
+            )
+            try:
+                await self._set_everyone_send_messages(
+                    target, everyone, original_send_messages, reason=reason
+                )
+                await self.mod_service.cancel_channel_lock(interaction.guild.id, target.id)
+            except (discord.HTTPException, SQLAlchemyError, ChannelLockStateError):
+                logger.exception(
+                    "Channel lock compensation was incomplete for guild %s channel %s.",
+                    interaction.guild.id,
+                    target.id,
+                )
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "Channel Lock Needs Review",
+                        "The lock could not be recorded and automatic restoration was "
+                        "incomplete. The saved state was retained for manual review.",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Channel Lock Failed",
+                    "The lock could not be recorded; the original permissions were restored.",
+                ),
+                ephemeral=True,
+            )
+            return
         await interaction.response.send_message(
             embed=warning_embed("Channel Locked", f"{target.mention} is now locked.\n{reason}")
         )
@@ -634,18 +789,148 @@ class ModerationCog(commands.Cog, name="Moderation"):
         target = channel or interaction.channel
         if not isinstance(target, discord.TextChannel):
             return
-        await target.set_permissions(
-            interaction.guild.default_role, send_messages=None, reason=reason
-        )
-        await self.mod_service.create_case(
-            interaction.guild.id,
-            action="unlock",
-            target_id=target.id,
-            moderator_id=interaction.user.id,
-            reason=reason,
-        )
+        try:
+            snapshot = await self.mod_service.begin_channel_unlock(interaction.guild.id, target.id)
+        except ChannelLockStateError:
+            try:
+                state = await self.mod_service.get_channel_lock_state(
+                    interaction.guild.id, target.id
+                )
+            except SQLAlchemyError:
+                logger.exception("Unable to verify lock state for channel %s.", target.id)
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "Channel Unlock Failed",
+                        "The saved permission state could not be checked; no permission changed.",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            if state is None:
+                message = (
+                    "No saved original permission exists for this channel. It may have been "
+                    "locked before safe restoration was available; its previous setting cannot "
+                    "be inferred, so no permission was changed."
+                )
+            else:
+                message = (
+                    "A previous lock operation is incomplete or already being changed. "
+                    "No permission was changed; review this channel before retrying."
+                )
+            await interaction.response.send_message(
+                embed=error_embed("Unsafe Unlock Refused", message),
+                ephemeral=True,
+            )
+            return
+        except SQLAlchemyError:
+            logger.exception("Unable to read saved lock state for channel %s.", target.id)
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Channel Unlock Failed",
+                    "The saved permission state could not be read; no permission was changed.",
+                ),
+                ephemeral=True,
+            )
+            return
+
+        try:
+            await self._set_everyone_send_messages(
+                target,
+                interaction.guild.default_role,
+                snapshot.original_send_messages,
+                reason=reason,
+            )
+        except discord.Forbidden:
+            reset_failed = False
+            try:
+                await self.mod_service.reset_channel_unlock(interaction.guild.id, target.id)
+            except (SQLAlchemyError, ChannelLockStateError):
+                reset_failed = True
+                logger.exception("Unable to reset unlock state for channel %s.", target.id)
+            message = (
+                "I cannot restore this channel's permissions. Its saved state could not be "
+                "reset and needs manual review."
+                if reset_failed
+                else "I cannot restore this channel's permissions."
+            )
+            await interaction.response.send_message(
+                embed=error_embed("Permission Error", message),
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            try:
+                await self._set_everyone_send_messages(
+                    target, interaction.guild.default_role, False, reason=reason
+                )
+                await self.mod_service.reset_channel_unlock(interaction.guild.id, target.id)
+            except (discord.HTTPException, SQLAlchemyError, ChannelLockStateError):
+                logger.exception(
+                    "Unlock failed and compensation was incomplete for channel %s.", target.id
+                )
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "Channel Unlock Needs Review",
+                        "Discord could not confirm the unlock, and automatic restoration was "
+                        "incomplete. The saved state was retained for manual review.",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Channel Unlock Failed", "Discord could not unlock this channel."
+                ),
+                ephemeral=True,
+            )
+            return
+
+        try:
+            await self.mod_service.record_channel_unlock(
+                interaction.guild.id,
+                target.id,
+                moderator_id=interaction.user.id,
+                reason=reason,
+            )
+        except (SQLAlchemyError, ChannelLockStateError):
+            logger.exception(
+                "Unable to record channel unlock for guild %s channel %s.",
+                interaction.guild.id,
+                target.id,
+            )
+            try:
+                await self._set_everyone_send_messages(
+                    target, interaction.guild.default_role, False, reason=reason
+                )
+                await self.mod_service.reset_channel_unlock(interaction.guild.id, target.id)
+            except (discord.HTTPException, SQLAlchemyError, ChannelLockStateError):
+                logger.exception(
+                    "Channel unlock compensation was incomplete for guild %s channel %s.",
+                    interaction.guild.id,
+                    target.id,
+                )
+                await interaction.response.send_message(
+                    embed=error_embed(
+                        "Channel Unlock Needs Review",
+                        "The unlock could not be recorded and automatic restoration was "
+                        "incomplete. The saved state was retained for manual review.",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                embed=error_embed(
+                    "Channel Unlock Failed",
+                    "The unlock could not be recorded; the channel was re-locked.",
+                ),
+                ephemeral=True,
+            )
+            return
         await interaction.response.send_message(
-            embed=success_embed("Channel Unlocked", f"{target.mention} is now unlocked.")
+            embed=success_embed(
+                "Channel Unlocked",
+                f"Restored {target.mention}'s original @everyone message permission.",
+            )
         )
 
     @app_commands.command(name="nick", description="Change or reset a member's nickname.")

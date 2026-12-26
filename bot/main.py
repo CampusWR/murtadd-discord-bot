@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from core.config import Settings, get_settings
+from core.logging import configure_logging
 from database.session import DatabaseManager, get_db_manager
 from services.scheduler import JobScheduler
 
@@ -42,6 +43,11 @@ class MurtaddBot(commands.Bot):
         db_manager: DatabaseManager | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        configure_logging(
+            level=self.settings.log_level,
+            log_format=self.settings.log_format,
+            settings=self.settings,
+        )
         self.db_manager = db_manager or get_db_manager()
         self.scheduler = JobScheduler(self.db_manager)
         super().__init__(

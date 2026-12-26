@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 
 from core.constants import LogCategory
 from database.base import utc_now
@@ -13,7 +16,7 @@ from database.repositories.audit_repo import AuditRepository
 from database.session import DatabaseManager
 from services.automod import AutomodDecision, AutomodService
 from services.logging_service import LoggingService
-from services.moderation import ModerationService
+from services.moderation import CASE_CREATE_ATTEMPTS, ModerationService
 from services.onboarding import OnboardingService
 from services.scheduler import JobScheduler
 
@@ -63,6 +66,105 @@ async def test_moderation_cases_isolation_notes_and_appeals(db_manager: Database
         assert "moderation.note_added" in actions
         assert "moderation.appeal_submitted" in actions
         assert "moderation.appeal_accepted" in actions
+
+
+async def test_concurrent_moderation_cases_receive_unique_numbers(
+    db_manager: DatabaseManager,
+) -> None:
+    import asyncio
+
+    mod = ModerationService(db_manager)
+    cases = await asyncio.gather(
+        *(
+            mod.create_case(
+                3003,
+                action="warn",
+                target_id=member_id,
+                moderator_id=1,
+                reason=f"Concurrent case {member_id}",
+            )
+            for member_id in range(20, 40)
+        )
+    )
+
+    assert sorted(case.case_number for case in cases) == list(range(1, 21))
+    persisted = await mod.list_cases(3003, limit=50)
+    assert len(persisted) == 20
+    assert len({case.case_number for case in persisted}) == 20
+
+
+async def test_moderation_case_retries_sqlite_contention(db_manager: DatabaseManager) -> None:
+    mod = ModerationService(db_manager)
+    state = {"injected": False}
+
+    def fail_first_case_insert(*event_args: object) -> None:
+        if len(event_args) < 4:
+            raise AssertionError("Unexpected SQLAlchemy cursor event arguments.")
+        statement = event_args[2]
+        parameters = event_args[3]
+        if (
+            isinstance(statement, str)
+            and statement.startswith("INSERT INTO moderation_cases")
+            and not state["injected"]
+        ):
+            state["injected"] = True
+            raise OperationalError(
+                statement,
+                parameters,
+                sqlite3.OperationalError("database is locked"),
+            )
+
+    event.listen(db_manager.engine.sync_engine, "before_cursor_execute", fail_first_case_insert)
+    try:
+        case = await mod.create_case(
+            4004,
+            action="warn",
+            target_id=50,
+            moderator_id=1,
+            reason="Retry after transient SQLite contention",
+        )
+    finally:
+        event.remove(db_manager.engine.sync_engine, "before_cursor_execute", fail_first_case_insert)
+
+    assert state["injected"] is True
+    assert case.case_number == 1
+    assert len(await mod.list_cases(4004)) == 1
+
+
+async def test_moderation_case_fails_after_bounded_sqlite_retries(
+    db_manager: DatabaseManager,
+) -> None:
+    mod = ModerationService(db_manager)
+    attempts = {"count": 0}
+
+    def fail_case_insert(*event_args: object) -> None:
+        if len(event_args) < 4:
+            raise AssertionError("Unexpected SQLAlchemy cursor event arguments.")
+        statement = event_args[2]
+        parameters = event_args[3]
+        if isinstance(statement, str) and statement.startswith("INSERT INTO moderation_cases"):
+            attempts["count"] += 1
+            raise OperationalError(
+                statement,
+                parameters,
+                sqlite3.OperationalError("database is locked"),
+            )
+
+    event.listen(db_manager.engine.sync_engine, "before_cursor_execute", fail_case_insert)
+    try:
+        with pytest.raises(OperationalError, match="database is locked"):
+            await mod.create_case(
+                4005,
+                action="warn",
+                target_id=50,
+                moderator_id=1,
+                reason="Contention remains after all retries",
+            )
+    finally:
+        event.remove(db_manager.engine.sync_engine, "before_cursor_execute", fail_case_insert)
+
+    assert attempts["count"] == CASE_CREATE_ATTEMPTS
+    assert await mod.list_cases(4005) == []
 
 
 async def test_automod_escalation_chain_persistence(db_manager: DatabaseManager) -> None:
