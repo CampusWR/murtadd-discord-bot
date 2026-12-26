@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from sqlalchemy import text
 
 from core.config import BASE_DIR
@@ -73,7 +75,13 @@ def test_alembic_upgrade_downgrade_round_trip(tmp_path: Path) -> None:
     db_path = tmp_path / "alembic_roundtrip.db"
     env = os.environ.copy()
     env["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path}"
-    alembic_bin = Path(sys.executable).parent / "alembic"
+    alembic_bin = shutil.which("alembic")
+    if alembic_bin is None:
+        windows_script = Path(sys.executable).parent / "Scripts" / "alembic.exe"
+        if windows_script.is_file():
+            alembic_bin = str(windows_script)
+    if alembic_bin is None:
+        pytest.fail("Alembic executable was not found on PATH or in the Python Scripts directory.")
 
     for args in (["upgrade", "head"], ["downgrade", "base"], ["upgrade", "head"]):
         proc = subprocess.run(  # noqa: S603

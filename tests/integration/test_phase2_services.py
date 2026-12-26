@@ -144,3 +144,100 @@ async def test_scheduler_recovers_overdue_jobs_and_cancels(db_manager: DatabaseM
     executed = await scheduler.run_due_once()
     assert executed == 1
     assert handled == [111]
+
+
+async def test_scheduler_recovers_running_jobs_after_process_restart(
+    db_manager: DatabaseManager,
+) -> None:
+    from sqlalchemy import update
+
+    from database.repositories.guild_repo import GuildRepository
+
+    async with db_manager.session_factory() as session:
+        await GuildRepository(session).get_or_create_guild(1001)
+        job = ScheduledJob(
+            guild_id=1001,
+            job_type="restart_recovery",
+            payload={"process": "crashed"},
+            run_at=utc_now() - timedelta(minutes=10),
+            status="running",
+        )
+        session.add(job)
+        await session.commit()
+        await session.refresh(job)
+        job_id = job.id
+        await session.execute(
+            update(ScheduledJob)
+            .where(ScheduledJob.id == job_id)
+            .values(updated_at=utc_now() - timedelta(minutes=10))
+        )
+        await session.commit()
+
+    scheduler = JobScheduler(db_manager, running_timeout_seconds=300)
+    handled: list[int] = []
+
+    async def handler(job: ScheduledJob) -> None:
+        handled.append(job.id)
+
+    scheduler.register_handler("restart_recovery", handler)
+    executed = await scheduler.run_due_once()
+
+    assert executed == 1
+    assert handled == [job_id]
+    async with db_manager.session_factory() as session:
+        recovered = await session.get(ScheduledJob, job_id)
+        assert recovered is not None
+        assert recovered.status == "completed"
+
+
+async def test_scheduler_retries_with_backoff_and_permanent_failure(
+    db_manager: DatabaseManager,
+) -> None:
+    from database.repositories.guild_repo import GuildRepository
+
+    async with db_manager.session_factory() as session:
+        await GuildRepository(session).get_or_create_guild(1001)
+        await session.commit()
+
+    async def always_fails(_job: ScheduledJob) -> None:
+        raise RuntimeError("temporary dependency failure")
+
+    scheduler = JobScheduler(
+        db_manager,
+        max_attempts=3,
+        retry_backoff_base_seconds=30,
+        retry_backoff_max_seconds=60,
+    )
+    scheduler.register_handler("retry_test", always_fails)
+    now = utc_now()
+    job = await scheduler.schedule(
+        1001,
+        "retry_test",
+        now - timedelta(seconds=1),
+        {"marker": "retry"},
+    )
+
+    assert await scheduler.run_due_once(now=now) == 0
+    async with db_manager.session_factory() as session:
+        first = await session.get(ScheduledJob, job.id)
+        assert first is not None
+        assert first.status == "scheduled"
+        assert first.payload["attempts"] == 1
+        assert first.payload["next_attempt_at"] is not None
+        retry_one = first.run_at
+
+    assert await scheduler.run_due_once(now=retry_one) == 0
+    async with db_manager.session_factory() as session:
+        second = await session.get(ScheduledJob, job.id)
+        assert second is not None
+        assert second.status == "scheduled"
+        assert second.payload["attempts"] == 2
+        retry_two = second.run_at
+
+    assert await scheduler.run_due_once(now=retry_two) == 0
+    async with db_manager.session_factory() as session:
+        final = await session.get(ScheduledJob, job.id)
+        assert final is not None
+        assert final.status == "failed"
+        assert final.payload["attempts"] == 3
+        assert final.last_error == "temporary dependency failure"

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select, update
@@ -27,9 +27,25 @@ class JobScheduler:
     Survives restarts: overdue jobs remain SCHEDULED and execute immediately on recovery.
     """
 
-    def __init__(self, db_manager: DatabaseManager, *, poll_interval: float = 15.0) -> None:
+    def __init__(
+        self,
+        db_manager: DatabaseManager,
+        *,
+        poll_interval: float = 15.0,
+        max_attempts: int = 5,
+        retry_backoff_base_seconds: float = 30.0,
+        retry_backoff_max_seconds: float = 900.0,
+        running_timeout_seconds: float = 300.0,
+    ) -> None:
         self.db_manager = db_manager
         self.poll_interval = poll_interval
+        self.max_attempts = max(1, max_attempts)
+        self.retry_backoff_base_seconds = max(1.0, retry_backoff_base_seconds)
+        self.retry_backoff_max_seconds = max(
+            self.retry_backoff_base_seconds,
+            retry_backoff_max_seconds,
+        )
+        self.running_timeout_seconds = max(1.0, running_timeout_seconds)
         self._handlers: dict[str, JobHandler] = {}
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -65,7 +81,7 @@ class JobScheduler:
             stmt = select(ScheduledJob).where(
                 ScheduledJob.guild_id == guild_id,
                 ScheduledJob.job_type == job_type,
-                ScheduledJob.status == JobStatus.SCHEDULED.value,
+                ScheduledJob.status.in_((JobStatus.SCHEDULED.value, JobStatus.RUNNING.value)),
             )
             jobs = (await session.execute(stmt)).scalars().all()
             cancelled = 0
@@ -81,6 +97,20 @@ class JobScheduler:
         """Fetch and execute due jobs; safe to call directly from tests."""
         current = now or utc_now()
         async with self.db_manager.session_factory() as session:
+            recovery_cutoff = current - timedelta(seconds=self.running_timeout_seconds)
+            await session.execute(
+                update(ScheduledJob)
+                .where(
+                    ScheduledJob.status == JobStatus.RUNNING.value,
+                    ScheduledJob.updated_at <= recovery_cutoff,
+                )
+                .values(
+                    status=JobStatus.SCHEDULED.value,
+                    run_at=recovery_cutoff,
+                    last_error="Recovered from an interrupted RUNNING state.",
+                )
+            )
+            await session.commit()
             stmt = (
                 select(ScheduledJob)
                 .where(
@@ -106,23 +136,77 @@ class JobScheduler:
                     error=f"No handler registered for job_type='{job.job_type}'",
                 )
                 continue
+            payload = dict(job.payload)
+            previous_attempts = max(0, int(payload.get("attempts", 0)))
+            payload["attempts"] = previous_attempts + 1
             try:
                 await handler(job)
-                await self._mark_status(job.id, JobStatus.COMPLETED)
+                await self._mark_status(
+                    job.id,
+                    JobStatus.COMPLETED,
+                    payload=payload,
+                )
                 processed += 1
             except Exception as exc:
-                logger.exception("Scheduled job %s (%s) failed.", job.id, job.job_type)
-                await self._mark_status(job.id, JobStatus.FAILED, error=str(exc))
+                attempt_number = payload["attempts"]
+                error = str(exc)[:2000]
+                payload["last_error"] = error
+                if attempt_number >= self.max_attempts:
+                    logger.error(
+                        "Scheduled job %s (%s) permanently failed after %d attempt(s): %s",
+                        job.id,
+                        job.job_type,
+                        attempt_number,
+                        error,
+                    )
+                    await self._mark_status(
+                        job.id,
+                        JobStatus.FAILED,
+                        error=error,
+                        payload=payload,
+                    )
+                else:
+                    backoff = min(
+                        self.retry_backoff_max_seconds,
+                        self.retry_backoff_base_seconds * (2 ** (attempt_number - 1)),
+                    )
+                    retry_at = current + timedelta(seconds=backoff)
+                    payload["next_attempt_at"] = retry_at.isoformat()
+                    logger.warning(
+                        "Scheduled job %s (%s) failed on attempt %d/%d; retrying at %s: %s",
+                        job.id,
+                        job.job_type,
+                        attempt_number,
+                        self.max_attempts,
+                        retry_at.isoformat(),
+                        error,
+                    )
+                    await self._mark_status(
+                        job.id,
+                        JobStatus.SCHEDULED,
+                        error=error,
+                        payload=payload,
+                        run_at=retry_at,
+                    )
         return processed
 
     async def _mark_status(
-        self, job_id: int, status: JobStatus, *, error: str | None = None
+        self,
+        job_id: int,
+        status: JobStatus,
+        *,
+        error: str | None = None,
+        payload: dict[str, Any] | None = None,
+        run_at: datetime | None = None,
     ) -> None:
         async with self.db_manager.session_factory() as session:
+            values: dict[str, Any] = {"status": status.value, "last_error": error}
+            if payload is not None:
+                values["payload"] = payload
+            if run_at is not None:
+                values["run_at"] = run_at
             await session.execute(
-                update(ScheduledJob)
-                .where(ScheduledJob.id == job_id)
-                .values(status=status.value, last_error=error)
+                update(ScheduledJob).where(ScheduledJob.id == job_id).values(**values)
             )
             await session.commit()
 

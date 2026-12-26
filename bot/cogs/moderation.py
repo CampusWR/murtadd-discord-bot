@@ -33,6 +33,10 @@ from services.scheduler import JobScheduler
 logger = logging.getLogger(__name__)
 
 
+class TemporaryGuildUnavailableError(RuntimeError):
+    """Raised when a temporary-ban expiration cannot reach its Discord guild."""
+
+
 class ModerationCog(commands.Cog, name="Moderation"):
     """Moderation commands backed by sequential Case IDs and immutable AuditLog records."""
 
@@ -67,7 +71,7 @@ class ModerationCog(commands.Cog, name="Moderation"):
     async def _handle_tempban_expire(self, job: ScheduledJob) -> None:
         guild = self.bot.get_guild(job.guild_id)
         if guild is None:
-            return
+            raise TemporaryGuildUnavailableError(f"Discord guild {job.guild_id} is unavailable.")
         user_id = int(job.payload["user_id"])
         case_number = int(job.payload.get("case_number", 0))
         try:
@@ -75,15 +79,20 @@ class ModerationCog(commands.Cog, name="Moderation"):
                 discord.Object(id=user_id),
                 reason=f"Temporary ban Case #{case_number} expired.",
             )
-            await self.mod_service.create_case(
-                guild.id,
-                action="unban",
-                target_id=user_id,
-                moderator_id=self.bot.user.id if self.bot.user else 0,
-                reason=f"Automatic unban after tempban Case #{case_number}.",
-            )
         except discord.NotFound:
             logger.info("Tempban user %s already unbanned in guild %s.", user_id, guild.id)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            raise TemporaryGuildUnavailableError(
+                f"Discord guild {guild.id} could not process tempban expiration."
+            ) from exc
+
+        await self.mod_service.create_case(
+            guild.id,
+            action="unban",
+            target_id=user_id,
+            moderator_id=self.bot.user.id if self.bot.user else 0,
+            reason=f"Automatic unban after tempban Case #{case_number}.",
+        )
 
     async def _emit_mod_log(
         self,
