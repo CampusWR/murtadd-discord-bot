@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 DEFAULT_DB_PATH = "data/bot.sqlite3"
-DEFAULT_ACTIVITY = "Always monitoring your behavior"
+DEFAULT_ACTIVITY = "Tunis Al-Murtadda"
 VALID_LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 
 

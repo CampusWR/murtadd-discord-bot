@@ -99,7 +99,7 @@ class WardenBot(commands.Bot):
         await self.db.connect()
         self._session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=15),
-            headers={"User-Agent": "warden-bot (+https://github.com/HilthonTT/warden-bot)"},
+            headers={"User-Agent": "MURTADD Discord Bot"},
         )
 
         from cogs.tickets import TicketCloseView, TicketPanelView
